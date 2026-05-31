@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""
+xero — a swiss-army CLI over the Xero accounting API, for catch-up bookkeeping
+and audit reconstruction.
+
+Extending it is deliberately trivial: every subcommand is a function decorated
+with @command. To add one, write a function `cmd_<name>(args, api)` and register
+it. See CONTRIBUTING.md.
+
+    xero auth url                       # build the PKCE authorize URL (re-auth)
+    xero auth exchange '<redirect-url>' # finish authorization, pick the org
+    xero auth status                    # WHO are we connected to? wrong-org guard
+    xero auth refresh                   # force a token refresh
+    xero whoami                         # org identity + financial year
+    xero ratecheck                      # remaining minute/day quota (1 cheap call)
+    xero get <Endpoint> [--where W] [--order O] [--all]
+    xero report <Name> [--date D] [--from D --to D]
+    xero pdf <InvoiceID> <out.pdf>      # download an invoice PDF
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xero_client import XeroClient, XeroError, xero_home  # noqa: E402
+
+# Granular scope set. Post-2026-03 Xero apps must request granular scopes explicitly;
+# the broad accounting.transactions / accounting.reports.read are REJECTED (invalid_scope),
+# not downgraded. This is the proven-accepted granular set. See references/auth.md.
+DEFAULT_SCOPE = (
+    "openid profile email offline_access "
+    "accounting.contacts accounting.contacts.read "
+    "accounting.settings accounting.settings.read "
+    "accounting.attachments accounting.attachments.read "
+    "accounting.invoices accounting.invoices.read "
+    "accounting.payments accounting.payments.read "
+    "accounting.banktransactions accounting.banktransactions.read "
+    "accounting.manualjournals accounting.manualjournals.read "
+    "accounting.budgets.read "
+    "accounting.reports.aged.read accounting.reports.balancesheet.read "
+    "accounting.reports.banksummary.read accounting.reports.budgetsummary.read "
+    "accounting.reports.executivesummary.read accounting.reports.profitandloss.read "
+    "accounting.reports.trialbalance.read accounting.reports.taxreports.read "
+    "accounting.reports.tenninetynine.read "
+    "assets projects files "
+    "payroll.employees payroll.payruns payroll.payslip payroll.settings payroll.timesheets"
+)
+
+_REGISTRY: dict = {}
+
+
+def command(name, help=""):
+    def deco(fn):
+        _REGISTRY[name] = (fn, help)
+        return fn
+    return deco
+
+
+def _api(require_tokens=True) -> XeroClient:
+    return XeroClient(require_tokens=require_tokens)
+
+
+# ── auth ─────────────────────────────────────────────────────────────────────
+@command("auth", "OAuth: url | exchange <redirect-url> | status | refresh")
+def cmd_auth(args):
+    sub = args.rest[0] if args.rest else "status"
+    pending_path = xero_home() / "pending_auth.json"
+
+    if sub == "url":
+        api = _api(require_tokens=False)
+        scope = os.environ.get("XERO_SCOPE", DEFAULT_SCOPE)
+        url, pending = api.authorize_url(scope)
+        pending_path.parent.mkdir(parents=True, exist_ok=True)
+        pending_path.write_text(json.dumps(pending, indent=2))
+        pending_path.chmod(0o600)
+        print("Open this URL while logged into Xero, then PICK THE CORRECT ORG:\n")
+        print(url)
+        print(f"\nAfter consent the browser will fail to load {pending['redirect_uri']} "
+              f"(expected). Copy the full address-bar URL and run:\n"
+              f"  xero auth exchange '<that-url>'")
+        return 0
+
+    if sub == "exchange":
+        if len(args.rest) < 2:
+            print("usage: xero auth exchange '<redirect-url>'", file=sys.stderr)
+            return 2
+        if not pending_path.exists():
+            print("no pending_auth.json — run `xero auth url` first", file=sys.stderr)
+            return 2
+        api = _api(require_tokens=False)
+        pending = json.loads(pending_path.read_text())
+        conns = api.exchange_code(args.rest[1], pending)
+        pending_path.unlink()
+        print("Authorized. Connected tenants:")
+        for c in conns:
+            print(f"  {c.get('tenantName')!r}  id={c.get('tenantId')}  type={c.get('tenantType')}")
+        try:
+            api.assert_tenant()
+            print(f"\n✓ tenant pinned: {api._toks.get('tenant_name')} ({api.tenant_id})")
+        except XeroError as e:
+            print(f"\n⚠️  {e}", file=sys.stderr)
+            return 1
+        return 0
+
+    if sub == "refresh":
+        api = _api()
+        api._refresh_if_needed(force=True)
+        print("refreshed; access token valid ~30 min")
+        return 0
+
+    # default: status
+    return cmd_status(args)
+
+
+@command("status", "connection identity + wrong-org / TRIAL guard")
+def cmd_status(args):
+    try:
+        api = _api()
+    except XeroError as e:
+        print(f"✗ {e}")
+        return 1
+    conns = api.connections()
+    print("Connected tenants (live, from /connections):")
+    for c in conns:
+        print(f"  {c.get('tenantName')!r}  id={c.get('tenantId')}  type={c.get('tenantType')}")
+    org = api.organisation()
+    want = api.cfg.get("expected_tenant_id")
+    ok = (not want) or api.tenant_id == want
+    trial = org.get("Class") == "TRIAL"
+    print(f"\nActive tenant : {org.get('Name')!r}  id={api.tenant_id}")
+    print(f"Class         : {org.get('Class')}{'   ⚠️ TRIAL — not a real company file!' if trial else ''}")
+    print(f"FY end        : {org.get('FinancialYearEndDay')}/{org.get('FinancialYearEndMonth')}")
+    if want:
+        print(f"Expected      : {api.cfg.get('expected_tenant_name')} ({want})")
+        print("Match         : " + ("✓ OK" if ok else "✗ WRONG ORG — re-authorize and pick the right one"))
+    rem = api.rate_remaining()
+    print(f"Quota         : minute={rem['minute']} day={rem['day']} app={rem['app_minute']}")
+    return 0 if (ok and not trial) else 1
+
+
+@command("whoami", "print organisation identity")
+def cmd_whoami(args):
+    api = _api()
+    o = api.organisation()
+    for k in ("Name", "LegalName", "OrganisationID", "CountryCode", "BaseCurrency",
+              "FinancialYearEndDay", "FinancialYearEndMonth", "Class", "Edition"):
+        print(f"{k:22}: {o.get(k)}")
+    return 0
+
+
+@command("ratecheck", "remaining minute/day quota via one cheap call")
+def cmd_ratecheck(args):
+    api = _api()
+    api.get("Organisation")
+    rem = api.rate_remaining()
+    for k, mx in (("minute", 60), ("day", 5000), ("app_minute", 10000)):
+        v = rem.get(k)
+        if v is not None:
+            n = int(v); pct = round(100 * n / mx)
+            bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
+            print(f"  {k:11} {n:>6}/{mx} ({pct:>3}%) [{bar}]")
+    return 0
+
+
+# ── generic reads ──────────────────────────────────────────────────────────
+@command("get", "GET an endpoint: xero get Contacts --where '...' --order '...' [--all]")
+def cmd_get(args):
+    api = _api()
+    api.assert_tenant(allow_override=args.force)
+    endpoint = args.rest[0]
+    if args.all:
+        recs = list(api.list_all(endpoint, where=args.where, order=args.order))
+        print(json.dumps(recs, indent=2))
+    else:
+        params = {}
+        if args.where:
+            params["where"] = args.where
+        if args.order:
+            params["order"] = args.order
+        print(json.dumps(api.get(endpoint, params or None), indent=2))
+    return 0
+
+
+@command("report", "run a report: xero report TrialBalance --date 2026-03-31")
+def cmd_report(args):
+    api = _api()
+    api.assert_tenant(allow_override=args.force)
+    params = {}
+    if args.date:
+        params["date"] = args.date
+    if args.date_from:
+        params["fromDate"] = args.date_from
+    if args.date_to:
+        params["toDate"] = args.date_to
+    print(json.dumps(api.get(f"Reports/{args.rest[0]}", params or None), indent=2))
+    return 0
+
+
+@command("pdf", "download an invoice PDF: xero pdf <InvoiceID> <out.pdf>")
+def cmd_pdf(args):
+    api = _api()
+    api.assert_tenant(allow_override=args.force)
+    inv_id, out = args.rest[0], args.rest[1]
+    Path(out).write_bytes(api.get_pdf(f"Invoices/{inv_id}"))
+    print(f"wrote {out}  (day-quota remaining: {api.rate_remaining()['day']})")
+    return 0
+
+
+@command("attachments", "list/download attachments: xero attachments <Endpoint> <Guid> [<Filename> <out>]")
+def cmd_attachments(args):
+    api = _api()
+    api.assert_tenant(allow_override=args.force)
+    endpoint, guid = args.rest[0], args.rest[1]
+    if len(args.rest) >= 4:            # download one
+        fn, out = args.rest[2], args.rest[3]
+        data = api.download_attachment(endpoint, guid, fn)
+        Path(out).write_bytes(data)
+        print(f"wrote {out} ({len(data)} bytes)")
+    else:                               # list
+        atts = api.attachments(endpoint, guid)
+        if not atts:
+            print("(no attachments)")
+        for a in atts:
+            print(f"{a.get('FileName')}\t{a.get('MimeType')}\t{a.get('ContentLength')}B")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="xero", description="Swiss-army Xero API CLI")
+    p.add_argument("command", choices=sorted(_REGISTRY), help="subcommand")
+    p.add_argument("rest", nargs="*", help="subcommand arguments")
+    p.add_argument("--where")
+    p.add_argument("--order")
+    p.add_argument("--date")
+    p.add_argument("--from", dest="date_from")
+    p.add_argument("--to", dest="date_to")
+    p.add_argument("--all", action="store_true", help="paginate all records")
+    p.add_argument("--force", action="store_true", help="bypass wrong-org guard")
+    args = p.parse_args()
+    fn, _ = _REGISTRY[args.command]
+    try:
+        sys.exit(fn(args) or 0)
+    except XeroError as e:
+        print(f"✗ {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

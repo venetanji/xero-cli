@@ -1,0 +1,12 @@
+# Secrets & local state — NEVER commit
+config.json
+tokens.json
+pending_auth.json
+*.token.json
+
+# Python
+__pycache__/
+*.pyc
+
+# logs / scratch
+*.log
